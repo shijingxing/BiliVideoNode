@@ -37,20 +37,42 @@ def _build_client() -> tuple[OpenAI, str, int]:
     return OpenAI(api_key=api_key, base_url=base_url), model, max_tokens
 
 
+_MAX_CONTINUES = 3
+_CONTINUE_PROMPT = (
+    "你上一条回复因长度限制被截断。请紧接着最后一句继续输出剩余内容，"
+    "不要重复已经输出的部分，也不要添加任何解释。"
+)
+
+
 def _chat(client: OpenAI, model: str, prompt: str, max_tokens: int) -> str:
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=max_tokens,
-        )
-    except OpenAIError as exc:
-        raise RuntimeError(f"调用大模型失败：{exc}") from exc
-    choice = response.choices[0]
-    if choice.finish_reason == "length":
-        log("  ! 输出达到 max_tokens 上限，可能被截断（可调大 VIDEONOTE_MAX_TOKENS）")
-    content = (choice.message.content or "").strip()
+    messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+    parts: list[str] = []
+    for attempt in range(_MAX_CONTINUES + 1):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.3,
+                max_tokens=max_tokens,
+            )
+        except OpenAIError as exc:
+            raise RuntimeError(f"调用大模型失败：{exc}") from exc
+        choice = response.choices[0]
+        parts.append(choice.message.content or "")
+        if choice.finish_reason != "length":
+            break
+        if attempt == _MAX_CONTINUES:
+            raise RuntimeError(
+                f"大模型输出连续 {_MAX_CONTINUES + 1} 次达到上限仍未结束，"
+                "请调大 VIDEONOTE_MAX_TOKENS、更换模型或调小 VIDEONOTE_CHUNK_CHARS"
+            )
+        log("  ! 大模型输出达到上限，自动续写…")
+        messages = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": "".join(parts)},
+            {"role": "user", "content": _CONTINUE_PROMPT},
+        ]
+    content = "".join(parts).strip()
     if not content:
         raise RuntimeError("大模型返回了空内容，请重试或更换模型")
     return content
