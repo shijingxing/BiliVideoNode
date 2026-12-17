@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
@@ -44,6 +45,57 @@ def normalize_url(raw: str) -> str:
     return raw
 
 
+def with_page(url: str, page: int) -> str:
+    """把链接中的 p 参数替换为指定分 P（保留其它查询参数）。"""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "p"]
+    query.append(("p", str(page)))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def parse_pages(spec: str) -> list[int]:
+    """解析 --p 参数，如 "1,3,5-8" → [1, 3, 5, 6, 7, 8]。"""
+    pages: list[int] = []
+    for token in spec.replace("，", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_raw, end_raw = (x.strip() for x in token.split("-", 1))
+            if not (start_raw.isdigit() and end_raw.isdigit()):
+                raise RuntimeError(f"无效的 --p 范围：{token}")
+            start, end = int(start_raw), int(end_raw)
+            if start <= 0 or end < start:
+                raise RuntimeError(f"无效的 --p 范围：{token}")
+            pages.extend(range(start, end + 1))
+        else:
+            if not token.isdigit() or int(token) <= 0:
+                raise RuntimeError(f"无效的 --p 参数：{token}")
+            pages.append(int(token))
+    if not pages:
+        raise RuntimeError("--p 不能为空，示例：--p 1,3,5-8 或 --p all")
+    return list(dict.fromkeys(pages))  # 去重且保持顺序
+
+
+def _is_bilibili_video(url: str) -> bool:
+    parts = urlsplit(url)
+    return "bilibili.com" in parts.netloc and parts.path.startswith("/video/")
+
+
+def _part_label(meta: VideoMeta) -> str:
+    """分 P 的子目录名，如 "P09 2021-Pytorch 教学 part 1"。"""
+    title = meta.title.strip()
+    if meta.series_title and title.startswith(meta.series_title):
+        title = title[len(meta.series_title):].strip()
+    if meta.part_index:
+        title = re.sub(
+            rf"^[pP]\s*0*{meta.part_index}(?!\d)\s*[-_:：]?\s*", "", title
+        ).strip()
+    if title:
+        return f"P{meta.part_index:02d} {title}"
+    return f"P{meta.part_index:02d}"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="videonote",
@@ -76,12 +128,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--cookies-from-browser", help="从浏览器读取登录 Cookie，如 chrome、safari、edge"
     )
     parser.add_argument("--cookies", help="cookies.txt 文件路径")
+    parser.add_argument(
+        "--p",
+        "--pages",
+        dest="pages",
+        help="多 P 视频要处理的 P：如 1,3,5-8 或 all（默认按链接中的 ?p=，否则第 1 P）",
+    )
     parser.add_argument("--force", action="store_true", help="忽略缓存，重新执行全部步骤")
     return parser.parse_args(argv)
 
 
 def _resolve_note_dir(out_root: Path, meta: VideoMeta) -> Path:
-    note_dir = out_root / safe_filename(meta.title)
+    if meta.series_title and meta.part_index > 0:
+        parent = out_root / safe_filename(meta.series_title)
+        base_name = _part_label(meta)
+    else:
+        parent = out_root
+        base_name = meta.title
+    note_dir = parent / safe_filename(base_name)
     meta_file = note_dir / "meta.json"
     if meta_file.exists():
         try:
@@ -90,8 +154,27 @@ def _resolve_note_dir(out_root: Path, meta: VideoMeta) -> Path:
             old = {}
         if old.get("video_id") and old["video_id"] != meta.video_id:
             # 同名但不同视频，目录加 ID 区分
-            note_dir = out_root / safe_filename(f"{meta.title} [{meta.video_id}]")
+            note_dir = parent / safe_filename(f"{base_name} [{meta.video_id}]")
     return note_dir
+
+
+def _migrate_legacy_dir(out_root: Path, note_dir: Path, meta: VideoMeta) -> None:
+    """旧版本按视频全名建目录；改为系列目录后，把匹配的旧目录搬到新位置。"""
+    legacy = out_root / safe_filename(meta.title)
+    if note_dir == legacy or note_dir.exists() or not legacy.is_dir():
+        return
+    meta_file = legacy / "meta.json"
+    if not meta_file.exists():
+        return
+    try:
+        old = json.loads(meta_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return
+    if old.get("video_id") != meta.video_id:
+        return
+    note_dir.parent.mkdir(parents=True, exist_ok=True)
+    legacy.rename(note_dir)
+    log(f"→ 已迁移旧笔记目录：{note_dir}")
 
 
 def _get_segments(
@@ -173,26 +256,17 @@ def _get_slides(
             video.unlink(missing_ok=True)
 
 
-def _run(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
-    load_dotenv(_PROJECT_ROOT / ".env")
-    load_dotenv(Path.cwd() / ".env")  # pip 安装后从当前目录也能读到 .env
-    if args.model:
-        os.environ["VIDEONOTE_MODEL"] = args.model
-
-    missing = [tool for tool in ("ffmpeg",) if not which(tool)]
-    if missing:
-        raise RuntimeError(f"缺少外部工具：{', '.join(missing)}。macOS 可执行：brew install {missing[0]}")
-
-    url = normalize_url(args.url)
+def _process_url(url: str, args: argparse.Namespace, out_root: Path) -> Path | None:
     dl = Downloader(url, browser=args.cookies_from_browser, cookies_file=args.cookies)
 
     log(f"→ 解析视频信息：{url}")
     meta = dl.probe()
     log(f"  《{meta.title}》 时长 {fmt_duration(meta.duration)}")
+    if meta.part_count > 1:
+        log(f"  → 系列《{meta.series_title}》第 {meta.part_index}/{meta.part_count} P")
 
-    out_root = Path(args.out).expanduser().resolve()
     note_dir = _resolve_note_dir(out_root, meta)
+    _migrate_legacy_dir(out_root, note_dir, meta)
     note_dir.mkdir(parents=True, exist_ok=True)
     (note_dir / "meta.json").write_text(
         json.dumps(meta.__dict__, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -215,7 +289,7 @@ def _run(argv: list[str] | None = None) -> None:
     if args.no_summary:
         log(f"完成（已跳过总结）：{note_dir}")
         print(note_dir)
-        return
+        return None
 
     log("→ 调用大模型生成笔记…")
     body = summarize(segments, meta, note_dir, slide_list, force=args.force)
@@ -223,6 +297,58 @@ def _run(argv: list[str] | None = None) -> None:
     write_note(note_path, meta, body, len(slide_list))
     log("✓ 完成")
     print(note_path)
+    return note_path
+
+
+def _run(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    load_dotenv(_PROJECT_ROOT / ".env")
+    load_dotenv(Path.cwd() / ".env")  # pip 安装后从当前目录也能读到 .env
+    if args.model:
+        os.environ["VIDEONOTE_MODEL"] = args.model
+
+    missing = [tool for tool in ("ffmpeg",) if not which(tool)]
+    if missing:
+        raise RuntimeError(f"缺少外部工具：{', '.join(missing)}。macOS 可执行：brew install {missing[0]}")
+
+    out_root = Path(args.out).expanduser().resolve()
+    base_url = normalize_url(args.url)
+
+    if not args.pages:
+        _process_url(base_url, args, out_root)
+        return
+
+    if not _is_bilibili_video(base_url):
+        raise RuntimeError("--p 仅支持 B 站视频链接或 BV 号")
+
+    if args.pages.strip().lower() == "all":
+        log(f"→ 获取分 P 列表：{base_url}")
+        probe = Downloader(
+            base_url, browser=args.cookies_from_browser, cookies_file=args.cookies
+        ).probe()
+        if probe.part_count <= 1:
+            raise RuntimeError("该视频不是多 P 视频，或无法获取分 P 数量")
+        pages = list(range(1, probe.part_count + 1))
+    else:
+        pages = parse_pages(args.pages)
+
+    if len(pages) > 1:
+        log(f"→ 共处理 {len(pages)} 个 P：{', '.join(str(p) for p in pages)}")
+
+    failures: list[tuple[str, str]] = []
+    for idx, page in enumerate(pages, 1):
+        log(f"\n===== [{idx}/{len(pages)}] P{page} =====")
+        try:
+            _process_url(with_page(base_url, page), args, out_root)
+        except RuntimeError as exc:
+            if len(pages) == 1:
+                raise
+            log(f"  ! P{page} 处理失败：{exc}")
+            failures.append((f"P{page}", str(exc)))
+
+    if failures:
+        detail = "；".join(f"{name}: {err}" for name, err in failures)
+        raise RuntimeError(f"{len(failures)}/{len(pages)} 个 P 处理失败（{detail}）")
 
 
 def main(argv: list[str] | None = None) -> None:

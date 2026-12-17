@@ -6,8 +6,8 @@
 
 - 🎙️ **字幕优先，Whisper 兜底**：优先下载 UP 主 / CC / AI 字幕；没有字幕时用本地 Whisper 转写，输出带时间戳的文本
 - 🖼️ **关键画面自动截取**：定时抽帧 + 感知哈希去重，PPT 翻页、白板推导、代码演示都能截到，用 `--frame-interval` / `--slide-threshold` 调节疏密
-- 📝 **结构化复习笔记**：一句话主旨、知识地图、时间锚点正文、术语表、复习自测题；长视频自动 map-reduce 分段总结
-- 🧩 **多 P / 分集支持**：每个 P 独立成篇，可循环批量处理整门课
+- 📝 **结构化复习笔记**：一句话主旨、知识地图、时间锚点正文、术语表、复习自测题，以及老师视角的本讲总结；长视频自动 map-reduce 分段总结
+- 🧩 **多 P / 分集支持**：同系列不同 P 自动归档到 `notes/<系列标题>/P09 分集标题/`；用 `--p 1,3,5-8` 或 `--p all` 可一次批量处理多个 P
 - ⚡ **全流程缓存**：转写稿、画面截图、分段笔记落盘，换模型重跑不用重新下载/转写
 - 🔌 **模型自由**：任意 OpenAI 兼容接口，默认 DeepSeek，也可换 OpenAI、Kimi、通义、Claude 等
 - 🎛️ **可控开关**：`--no-summary` 只转写、`--no-slides` 不截图、`--keep-video` 保留视频、`--out` 自定义输出目录
@@ -33,8 +33,8 @@ B站视频 ──┬── 有字幕 → 直接下载（跳过转写）
                      ↓
         大模型总结（短材料单次 / 长材料 map-reduce）
                      ↓
-        notes/<视频标题>/
-          ├── note.md         # 结构化笔记（时间锚点、知识地图、术语表、复习题）
+        notes/<视频标题>/          # 多 P 视频为 notes/<系列标题>/P09 分集标题/
+          ├── note.md         # 结构化笔记（时间锚点、知识地图、术语表、复习题、老师视角总结）
           ├── transcript.txt  # 带时间戳的完整转写稿
           └── slides/         # 去重后的关键画面（PPT/白板/演示画面）
 ```
@@ -106,6 +106,12 @@ videonote BV1xx411c7mD --keep-video
 
 # 忽略缓存，全部重做
 videonote BV1xx411c7mD --force
+
+# 一次处理多个 P（逗号分隔，支持范围）
+videonote BV1Wv411h7kN --p 1,9-12
+
+# 处理该系列全部 P
+videonote BV1Wv411h7kN --p all
 ```
 
 常用参数：
@@ -113,6 +119,7 @@ videonote BV1xx411c7mD --force
 | 参数 | 说明 |
 |---|---|
 | `--out DIR` | 输出根目录，默认 `./notes` |
+| `--p PAGES` | 多 P 视频要处理的 P，如 `1,3,5-8` 或 `all`；不指定时按链接 `?p=` 或第 1 P |
 | `--cookies-from-browser BROWSER` | `chrome` / `safari` / `edge` / `firefox` |
 | `--cookies FILE` | 使用导出的 `cookies.txt` 文件（与上一项二选一） |
 | `--max-height N` | 截图用视频分辨率上限，默认 720 |
@@ -127,18 +134,22 @@ videonote BV1xx411c7mD --force
 
 ```
 notes/
-└── 视频标题/
-    ├── note.md          # 最终笔记
-    ├── transcript.txt   # [mm:ss] 带时间戳的转写稿
-    ├── transcript.srt   # SRT 字幕
-    ├── transcript.json  # 分段时间缓存（重跑时跳过转写）
-    ├── meta.json        # 视频元信息
-    ├── slides/          # 关键画面截图，文件名即时间点（00-12-30.jpg）
-    ├── video.mp4        # 仅 --keep-video 时保留的视频
-    └── work/            # 长视频 map-reduce 的分段笔记缓存
+├── 单集视频标题/
+│   ├── note.md          # 最终笔记
+│   ├── transcript.txt   # [mm:ss] 带时间戳的转写稿
+│   ├── transcript.srt   # SRT 字幕
+│   ├── transcript.json  # 分段时间缓存（重跑时跳过转写）
+│   ├── meta.json        # 视频元信息
+│   ├── slides/          # 关键画面截图，文件名即时间点（00-12-30.jpg）
+│   ├── video.mp4        # 仅 --keep-video 时保留的视频
+│   └── work/            # 长视频 map-reduce 的分段笔记缓存
+└── 多 P 系列标题/
+    ├── P01 第一集标题/   # 每个 P 的结构同上
+    └── P09 2021-Pytorch 教学 part 1/
 ```
 
 所有中间结果都会缓存：换个模型重跑总结，不会重新下载/转写。
+旧版本按视频全名建立的目录，在下次处理对应 P 时会自动迁移到系列目录下。
 
 ## 常见问题
 

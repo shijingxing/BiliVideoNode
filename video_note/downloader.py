@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .utils import run, which
+from .utils import log, run, which
 
 PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "ai-zh")
+_PART_ID_RE = re.compile(r"^(BV[0-9A-Za-z]+|av\d+)_p(\d+)$")
 
 
 @dataclass
@@ -19,6 +21,10 @@ class VideoMeta:
     title: str
     duration: float
     subtitle_langs: list[str] = field(default_factory=list)
+    series_id: str = ""
+    series_title: str = ""
+    part_index: int = 0
+    part_count: int = 0
 
 
 def pick_subtitle_lang(langs: list[str]) -> str | None:
@@ -55,8 +61,11 @@ class Downloader:
         if cookies_file:
             self.extra_args += ["--cookies", cookies_file]
 
-    def _cmd(self, *args: str) -> list[str]:
-        return [*_ytdlp_base(), "--no-warnings", "--no-playlist", *self.extra_args, *args]
+    def _cmd(self, *args: str, allow_playlist: bool = False) -> list[str]:
+        base = [*_ytdlp_base(), "--no-warnings"]
+        if not allow_playlist:
+            base.append("--no-playlist")
+        return [*base, *self.extra_args, *args]
 
     def probe(self) -> VideoMeta:
         # B 站等站点只有显式请求字幕时 yt-dlp 才会抓取字幕列表，否则 subtitles 恒为空
@@ -74,13 +83,47 @@ class Downloader:
         automatic = info.get("automatic_captions") or {}
         langs = list(subtitles) + [key for key in automatic if key not in subtitles]
         langs = [lang for lang in langs if lang != "danmaku"]  # 弹幕不是语音字幕
+        video_id = str(info.get("id") or "")
+        title = str(info.get("title") or "untitled")
+        series_id = ""
+        series_title = ""
+        part_index = 0
+        part_count = 0
+        match = _PART_ID_RE.match(video_id)
+        if match:
+            # 多 P 视频的 id 形如 BVxxxx_p9，再探测一次系列获取系列标题和总 P 数
+            series_id = match.group(1)
+            part_index = int(match.group(2))
+            try:
+                series_info = self.probe_series(series_id)
+                series_title = str(series_info.get("title") or title)
+                part_count = int(series_info.get("playlist_count") or 0)
+            except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+                log(f"  ! 获取系列信息失败（{exc}），按普通目录输出")
         return VideoMeta(
             url=self.url,
-            video_id=str(info.get("id") or ""),
-            title=str(info.get("title") or "untitled"),
+            video_id=video_id,
+            title=title,
             duration=float(info.get("duration") or 0.0),
             subtitle_langs=langs,
+            series_id=series_id,
+            series_title=series_title,
+            part_index=part_index,
+            part_count=part_count,
         )
+
+    def probe_series(self, series_id: str) -> dict:
+        """探测多 P 视频的系列信息（系列标题、总 P 数）。"""
+        url = f"https://www.bilibili.com/video/{series_id}/"
+        proc = run(
+            self._cmd(
+                "--flat-playlist",
+                "--dump-single-json",
+                url,
+                allow_playlist=True,
+            )
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
 
     def download_subtitles(self, lang: str, outdir: Path) -> Path:
         outdir.mkdir(parents=True, exist_ok=True)
